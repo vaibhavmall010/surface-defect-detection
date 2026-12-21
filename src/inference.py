@@ -44,7 +44,9 @@ class DefectClassifier:
         self.device = torch.device(
             device or ("cuda" if torch.cuda.is_available() else "cpu")
         )
-        self.model = build_model(model_name, num_classes=len(self.classes))
+        self.model = build_model(
+            model_name, num_classes=len(self.classes), pretrained=False
+        )
         state = torch.load(Path(model_path), map_location=self.device)
         self.model.load_state_dict(state)
         self.model.to(self.device)

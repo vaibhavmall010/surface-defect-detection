@@ -8,3 +8,4 @@ mlruns/
 !.gitkeep
 .venv/
 env/
+mlflow.db

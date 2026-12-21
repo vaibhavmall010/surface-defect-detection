@@ -48,9 +48,12 @@ Prediction + confidence + latency  ->  src/inference.py
 ## Key features
 
 - Deep-learning image classification in PyTorch, with a compact CNN tuned for
-  low-latency in-line inference and an optional ResNet-18 transfer-learning
-  variant when accuracy is prioritised over latency.
-- MLflow experiment tracking of parameters and per-epoch metrics.
+  low-latency in-line inference (about 24,000 parameters) and an optional
+  ResNet-18 transfer-learning variant when accuracy is prioritised over
+  latency. The ResNet-18 starts from ImageNet weights; its first layer is
+  converted to single-channel input by averaging the pretrained RGB filters.
+- MLflow experiment tracking of parameters, per-epoch and final metrics, and
+  the trained model file.
 - FastAPI inference service exposing `/predict`, `/health`, and `/classes`,
   returning the predicted class, confidence, per-class probabilities, and
   measured inference latency in milliseconds.
@@ -73,8 +76,11 @@ pip install -r requirements-dev.txt
 
 # 2. Train (uses synthetic data if data/ is empty)
 python -m src.train
+# or the pretrained ResNet-18 variant:
+python -c "from src.train import TrainConfig, train; train(TrainConfig(model_name='resnet18'))"
 
-# 3. Evaluate: writes confusion matrix and classification report to artifacts/
+# 3. Evaluate on the held-out validation images only: writes the confusion
+#    matrix and classification report to artifacts/
 PYTHONPATH=. python scripts/evaluate.py
 
 # 4. Serve the API
