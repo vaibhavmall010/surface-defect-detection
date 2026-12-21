@@ -1,7 +1,12 @@
 """Evaluate a trained model and write a confusion matrix and metrics report.
 
 Produces artifacts a reviewer expects to see for a quality-inspection model:
-per-class precision/recall/F1 and a confusion matrix image. In an in-line
+per-class precision/recall/F1 and a confusion matrix image.
+
+Evaluation uses only the held-out validation images recorded in
+``artifacts/split.json`` by the training run, so the scores are not inflated
+by images the model was trained on. The model type is read from
+``artifacts/config.json``. In an in-line
 setting the confusion matrix is what a process engineer reads to decide which
 defect classes are safe to automate and which still need human review.
 """
@@ -21,7 +26,7 @@ from sklearn.metrics import classification_report, confusion_matrix
 
 from src.dataset import DEFECT_CLASSES, SurfaceDefectDataset, index_dataset
 from src.model import build_model
-from src.transforms import build_eval_transform, generate_synthetic_dataset
+from src.transforms import build_eval_transform
 
 
 def main(
@@ -30,14 +35,33 @@ def main(
     output_dir: str = "artifacts",
 ) -> None:
     root = Path(data_root)
+    artifacts = Path(model_path).parent
     if not root.exists() or not index_dataset(root):
-        generate_synthetic_dataset(root, DEFECT_CLASSES, images_per_class=40, seed=7)
+        raise SystemExit(
+            f"No images found in {root}. Train first with `python -m src.train`, "
+            "which also creates the synthetic dataset if needed."
+        )
 
     samples = index_dataset(root)
+    split_path = artifacts / "split.json"
+    if split_path.exists():
+        val_indices = json.loads(split_path.read_text())["val_indices"]
+        samples = [samples[i] for i in val_indices]
+        print(f"Evaluating on {len(samples)} held-out validation images")
+    else:
+        print(
+            "WARNING: no split.json found, evaluating on ALL images. "
+            "These scores include training images and are optimistic."
+        )
     dataset = SurfaceDefectDataset(samples, transform=build_eval_transform())
 
+    config_path = artifacts / "config.json"
+    model_name = "cnn"
+    if config_path.exists():
+        model_name = json.loads(config_path.read_text()).get("model_name", "cnn")
+
     device = torch.device("cpu")
-    model = build_model("cnn", num_classes=len(DEFECT_CLASSES))
+    model = build_model(model_name, num_classes=len(DEFECT_CLASSES), pretrained=False)
     model.load_state_dict(torch.load(Path(model_path), map_location=device))
     model.eval()
 
@@ -50,13 +74,18 @@ def main(
             y_true.append(int(label))
 
     report = classification_report(
-        y_true, y_pred, target_names=DEFECT_CLASSES, output_dict=True, zero_division=0
+        y_true,
+        y_pred,
+        labels=list(range(len(DEFECT_CLASSES))),
+        target_names=DEFECT_CLASSES,
+        output_dict=True,
+        zero_division=0,
     )
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "classification_report.json").write_text(json.dumps(report, indent=2))
 
-    cm = confusion_matrix(y_true, y_pred)
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(DEFECT_CLASSES))))
     _plot_confusion_matrix(cm, DEFECT_CLASSES, out / "confusion_matrix.png")
     print(f"Overall accuracy: {report['accuracy']:.3f}")
     print(f"Artifacts written to {out}")

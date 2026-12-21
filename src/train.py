@@ -1,7 +1,9 @@
 """Training pipeline with MLflow experiment tracking.
 
 Runs an end-to-end training loop: index data, split, train, evaluate, and log
-parameters, metrics and the model artifact to MLflow. Designed to mirror how a
+parameters, per-epoch metrics, the final metrics and the trained model file
+to MLflow. The validation indices are saved so evaluation can use exactly the
+held-out images. Designed to mirror how a
 research prototype would be tracked before an in-line deployment decision.
 """
 
@@ -28,6 +30,7 @@ from src.transforms import (
 class TrainConfig:
     data_root: str = "data"
     model_name: str = "cnn"
+    pretrained: bool = True  # ImageNet initialisation for resnet18
     epochs: int = 8
     batch_size: int = 16
     learning_rate: float = 1e-3
@@ -52,7 +55,11 @@ def _ensure_data(config: TrainConfig) -> None:
 def build_dataloaders(
     config: TrainConfig,
 ) -> tuple[DataLoader, DataLoader]:
-    """Construct train and validation dataloaders."""
+    """Construct train and validation dataloaders.
+
+    The split is seeded, so the same validation images are held out on every
+    run with the same seed.
+    """
     _ensure_data(config)
     samples = index_dataset(Path(config.data_root))
     if not samples:
@@ -107,7 +114,11 @@ def train(config: TrainConfig) -> dict:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     train_loader, val_loader = build_dataloaders(config)
-    model = build_model(config.model_name, num_classes=len(DEFECT_CLASSES)).to(device)
+    model = build_model(
+        config.model_name,
+        num_classes=len(DEFECT_CLASSES),
+        pretrained=config.pretrained,
+    ).to(device)
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
 
@@ -130,24 +141,45 @@ def train(config: TrainConfig) -> dict:
     torch.save(model.state_dict(), model_path)
     (output_dir / "history.json").write_text(json.dumps(history, indent=2))
     (output_dir / "config.json").write_text(json.dumps(asdict(config), indent=2))
+    # Save the held-out validation indices so scripts/evaluate.py scores the
+    # model only on images it was not trained on.
+    val_indices = sorted(int(i) for i in val_loader.dataset.indices)
+    (output_dir / "split.json").write_text(
+        json.dumps({"seed": config.seed, "val_indices": val_indices}, indent=2)
+    )
 
-    _try_log_mlflow(config, history)
+    _try_log_mlflow(config, history, model_path)
     return history[-1] if history else {"loss": 0.0, "accuracy": 0.0}
 
 
-def _try_log_mlflow(config: TrainConfig, history: list[dict]) -> None:
-    """Log to MLflow if available; never fail training if it is not."""
+def _try_log_mlflow(config: TrainConfig, history: list[dict], model_path: Path) -> None:
+    """Log to MLflow if available; never fail training if it is not.
+
+    Logs the config, per-epoch validation metrics, the final metrics and the
+    trained weights file, so every run can be traced back to its model.
+    """
     try:
         import mlflow
     except ImportError:
         return
-    with mlflow.start_run():
-        mlflow.log_params(asdict(config))
-        for record in history:
-            mlflow.log_metrics(
-                {"val_loss": record["loss"], "val_accuracy": record["accuracy"]},
-                step=record["epoch"],
-            )
+    try:
+        with mlflow.start_run():
+            mlflow.log_params(asdict(config))
+            for record in history:
+                mlflow.log_metrics(
+                    {"val_loss": record["loss"], "val_accuracy": record["accuracy"]},
+                    step=record["epoch"],
+                )
+            if history:
+                mlflow.log_metrics(
+                    {
+                        "final_val_loss": history[-1]["loss"],
+                        "final_val_accuracy": history[-1]["accuracy"],
+                    }
+                )
+            mlflow.log_artifact(str(model_path), artifact_path="model")
+    except Exception as exc:  # tracking must never break training
+        print(f"MLflow logging skipped: {exc}")
 
 
 if __name__ == "__main__":
